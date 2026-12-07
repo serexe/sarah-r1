@@ -330,7 +330,17 @@ def main():
     p.add_argument('--backend',choices=('acp',),default='acp',
                    help='ACP-only reasoning; requires reviewed dedicated Sarah profile')
     p.add_argument('--enable-research',action='store_true',help='Scoped Tavily/explicit Exa, Gmail GET/search and conversation-only drafts')
-    args=p.parse_args();store=Store(args.db);store.recover()
+    args=p.parse_args()
+    from .runtime import stt_backend
+    try:
+        if stt_backend() == 'cohere-nano':
+            from .nano_stt import check_assets
+            check_assets()
+    except RuntimeError as exc:
+        raise SystemExit(f'STT setup: {exc}. For default Nano, set R1_NANO_STT_ASSETS to the absolute '
+                         'directory of pinned assets (docs/SETUP.md). To opt into Whisper, set '
+                         'R1_STT_BACKEND=whisper and provision its local model.') from None
+    store=Store(args.db);store.recover()
     from .acp_runtime import create_runtime
     adapter=create_runtime(store,args.hermes_source,args.backend)
     tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.minimum_version=ssl.TLSVersion.TLSv1_2

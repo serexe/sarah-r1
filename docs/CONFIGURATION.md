@@ -5,7 +5,9 @@ ACP is the only reasoning backend; `--backend acp` remains accepted for existing
 `config/bridge.env.example` lists generic values; it is not loaded automatically. Export approved values or use a private service-manager environment file. Never source untrusted env files. Integration flags require literal `1`; credentials alone do not enable a backend. No credentials are shipped.
 
 - `HERMES_GLOBAL_HOME` (optional): service-account global Hermes configuration and provider-secret home; defaults to `~/.hermes`. Never point it to the dedicated ACP profile. The global saved model/provider must resolve through installed Hermes with authorized credentials. No model availability claim is made.
-- `R1_WHISPER_MODELS`: local faster-whisper download/cache root, no automatic fetch.
+- `R1_STT_BACKEND`: unset selects `cohere-nano`; set `whisper` to explicitly opt into faster-whisper. Empty or unknown values are rejected. No automatic fallback.
+- `R1_NANO_STT_ASSETS`: required absolute path to the pinned model and runtime for Nano. See [asset provisioning](SETUP.md#default-speech-recognition-cohere-transcribe-2-nano).
+- `R1_WHISPER_MODELS`: faster-whisper model cache root, used only with `R1_STT_BACKEND=whisper`. Defaults to `.build/whisper-models` under the repo; no automatic fetch.
 - `R1_KOKORO_ROOT`: isolated TTS venv and ONNX/voice asset directory.
 - `R1_TIMEZONE`: IANA timezone shared by calendar schemas, receipts and speech; default UTC. Set before process start. Invalid timezone fails startup/import. Restart your own bridge to change module-level schemas; never mix timezone values across components.
 - HA: `R1_ENABLE_HA=1`, `R1_HA_ORIGIN`, `R1_HA_TOKEN`. Exact HTTP(S) origin only, no path/query/userinfo. Use HTTPS or a separately secured local network transport. **This backend permits any discovered HA service the token can invoke, including security-sensitive services, without repeated confirmation.** Narrow rights with a dedicated account/token and do not enable if this authorization model is unsuitable. The visible legacy confirmation UI is not an enforced HA approval policy.

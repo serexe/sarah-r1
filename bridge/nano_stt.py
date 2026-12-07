@@ -1,7 +1,6 @@
-"""Optional Linux STT: Cohere Transcribe 2 Nano via CrispASR v0.8.57.
+"""Default Linux STT: Cohere Transcribe 2 Nano via CrispASR v0.8.57.
 
-Whisper stays the default. To opt in, set R1_STT_BACKEND=cohere-nano and
-R1_NANO_STT_ASSETS to a trusted absolute directory with the pinned model and
+Set R1_NANO_STT_ASSETS to a trusted absolute directory with the pinned model and
 CrispASR/CPU libraries below. Provision them separately under their respective
 licenses; this module does not fetch or distribute them. Use a service Python
 with NumPy and a Linux host with FFmpeg and permission for unshare --net.
@@ -60,11 +59,14 @@ class Result(C.Structure):
 def verify_assets(root):
     for name, digest in {MODEL: MODEL_SHA256, **LIBS}.items():
         path = root / name
-        if path.is_symlink() or not path.is_file():
-            raise RuntimeError('nano_asset_missing')
-        with path.open('rb') as f:
-            if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
-                raise RuntimeError('nano_asset_hash_mismatch')
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError(f'nano_asset_missing: {name}')
+            with path.open('rb') as f:
+                if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
+                    raise RuntimeError(f'nano_asset_hash_mismatch: {name}')
+        except OSError:
+            raise RuntimeError(f'nano_asset_unreadable: {name}') from None
 
 
 @lru_cache(maxsize=1)
@@ -78,6 +80,10 @@ def asset_root():
     if not root.is_absolute():
         raise RuntimeError('nano_assets_not_configured')
     return root
+
+
+def check_assets():
+    return _checked_assets(asset_root())
 
 
 def _system_tool(name):
@@ -222,7 +228,7 @@ def _launch(command, audio):
 
 
 def transcribe(path, root=None):
-    root = _checked_assets(asset_root()) if root is None else root
+    root = check_assets() if root is None else root
     with Path(path).open('rb') as f:
         audio = f.read(MAX_WAV + 1)
     if not 44 <= len(audio) <= MAX_WAV:
@@ -233,8 +239,8 @@ def transcribe(path, root=None):
 def serve():
     # Exact production STT callable, with only a fixed synthetic fixture and no
     # route/admission, ACP, TTS, or database interaction. Do not bind until ready.
-    from .runtime import VoiceRuntime
-    if os.environ.get('R1_STT_BACKEND') != 'cohere-nano':
+    from .runtime import VoiceRuntime, stt_backend
+    if stt_backend() != 'cohere-nano':
         raise RuntimeError('nano_backend_not_selected')
     digest = os.environ.get('R1_NANO_PROBE_SHA256', '')
     expected = os.environ.get('R1_NANO_PROBE_TEXT', '')

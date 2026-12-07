@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
-from bridge import nano_stt as nano
+from bridge import nano_stt as nano, server
 from bridge.acp_client import ACPConfig
 from bridge.acp_runtime import ACPRuntime
 from bridge.core import Store
@@ -93,21 +93,59 @@ class NanoDecode(unittest.TestCase):
                     runtime.transcribe(path)
                 self.assertIsNone(runtime.whisper)
 
-    def test_default_keeps_public_whisper_model_and_local_only_options(self):
+    def test_unset_and_explicit_nano_route_to_native_decoder(self):
+        for env in ({}, {'R1_STT_BACKEND': 'cohere-nano'}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \
+                    patch.object(nano, 'transcribe', return_value='hello') as decode:
+                self.assertEqual(VoiceRuntime().transcribe('sample.wav'), 'hello')
+                decode.assert_called_once_with('sample.wav')
+
+    def test_explicit_whisper_keeps_model_and_local_only_options(self):
         model = Mock()
         model.return_value.transcribe.return_value = ([types.SimpleNamespace(text=' hello ')], None)
         fake = types.SimpleNamespace(WhisperModel=model)
-        with patch.dict(sys.modules, {'faster_whisper': fake}), patch.dict(os.environ, {'R1_WHISPER_MODELS': 'fixture-models'}):
-            os.environ.pop('R1_STT_BACKEND', None)
+        with patch.dict(sys.modules, {'faster_whisper': fake}), patch.dict(os.environ, {
+            'R1_STT_BACKEND': 'whisper', 'R1_WHISPER_MODELS': 'fixture-models',
+        }, clear=True), patch.object(nano, 'transcribe') as decode:
             self.assertEqual(VoiceRuntime().transcribe('sample.wav'), 'hello')
+            decode.assert_not_called()
         model.assert_called_once_with('base', device='cpu', compute_type='int8',
                                       download_root='fixture-models', local_files_only=True)
         model.return_value.transcribe.assert_called_once_with(
             'sample.wav', beam_size=3, language='en', vad_filter=True)
 
+    def test_normal_startup_checks_default_assets_before_listening(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(sys, 'argv', [
+            'bridge.server', '--db', str(Path(d) / 'state.db'), '--cert', 'fixture.pem',
+            '--key', 'fixture.key', '--hermes-source', d,
+        ]), patch('bridge.server.Store'), patch('bridge.server.make_app'), \
+                patch('bridge.server.ssl.SSLContext'), patch('bridge.server.web.run_app') as listen:
+            invalid = Path(d) / 'invalid'
+            invalid.mkdir()
+            (invalid / nano.MODEL).write_bytes(b'not the pinned model')
+            for env, error in (({}, 'nano_assets_not_configured'),
+                               ({'R1_NANO_STT_ASSETS': d}, 'nano_asset_missing'),
+                               ({'R1_NANO_STT_ASSETS': str(invalid)}, 'nano_asset_hash_mismatch')):
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(SystemExit, error + '.*R1_NANO_STT_ASSETS'):
+                        server.main()
+            listen.assert_not_called()
+            self.addCleanup(nano._checked_assets.cache_clear)
+            with patch.dict(os.environ, {'R1_NANO_STT_ASSETS': d}, clear=True), \
+                    patch.object(nano, 'verify_assets') as verify:
+                server.main()
+                verify.assert_called_once_with(Path(d))
+                listen.assert_called_once()
+            listen.reset_mock()
+            with patch.dict(os.environ, {'R1_STT_BACKEND': 'whisper'}, clear=True), \
+                    patch.object(nano, 'check_assets') as verify:
+                server.main()
+                verify.assert_not_called()
+                listen.assert_called_once()
+
     @NATIVE
     def test_startup_gate_checks_operator_probe_before_serving(self):
-        with patch.dict(os.environ, {**NATIVE_ENV, 'R1_STT_BACKEND': 'cohere-nano'}), \
+        with patch.dict(os.environ, NATIVE_ENV, clear=True), \
                 patch('bridge.server.main') as main:
             with patch.dict(os.environ, {'R1_NANO_PROBE_SHA256': '0' * 64}):
                 with self.assertRaisesRegex(RuntimeError, 'nano_probe_hash_mismatch'):
@@ -130,7 +168,7 @@ class NanoDecode(unittest.TestCase):
 class NanoWire(unittest.IsolatedAsyncioTestCase):
     @NATIVE
     async def test_normal_followup_silence_invalid_and_stop_keep_same_admission(self):
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {**NATIVE_ENV, 'R1_STT_BACKEND': 'cohere-nano'}):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, NATIVE_ENV, clear=True):
             p = Path(d)
             raw = convert(p/'phone.wav', 16000, 1).read_bytes()
             store = Store(p/'scratch.db')

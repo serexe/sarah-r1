@@ -167,6 +167,13 @@ def speech_text(text):
     return re.sub(r'\x00(\d+)\x00', lambda m: literals[int(m.group(1))], text).strip() or original.strip()
 
 
+def stt_backend():
+    backend = os.environ.get('R1_STT_BACKEND', 'cohere-nano')
+    if backend not in ('cohere-nano', 'whisper'):
+        raise RuntimeError('unknown_sarah_stt_backend')
+    return backend
+
+
 class VoiceRuntime:
     """Shared local voice utilities. Reasoning belongs to ACPRuntime only."""
     def __init__(self):
@@ -174,14 +181,11 @@ class VoiceRuntime:
         self.lock = threading.Lock()
 
     def transcribe(self, path):
-        # One shared admission lane. Explicit, local-only backend selection.
+        # One shared admission lane. Local-only backend selection, no fallback.
         with self.lock:
-            backend = os.environ.get('R1_STT_BACKEND', 'whisper')
-            if backend == 'cohere-nano':
+            if stt_backend() == 'cohere-nano':
                 from .nano_stt import transcribe
                 return transcribe(path)
-            if backend != 'whisper':
-                raise RuntimeError('unknown_sarah_stt_backend')
             if self.whisper is None:
                 from faster_whisper import WhisperModel
                 self.whisper = WhisperModel('base', device='cpu', compute_type='int8', download_root=os.getenv('R1_WHISPER_MODELS', str(Path(__file__).resolve().parents[1]/'.build/whisper-models')), local_files_only=True)

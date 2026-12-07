@@ -18,7 +18,41 @@ Optional native probes are retained as C++ source. They require Qt test/runtime 
 
 Use a dedicated unprivileged account and private directory; do not run a public listener as root. Python dependencies are in `requirements.txt`. `requirements-dev.txt` adds pytest. Supply an independently installed, compatible Hermes source tree and server-side authorized provider credentials for your saved global Hermes default. This repository does not include Hermes or its credentials. Verify internal API compatibility before enabling runtime; no tested Hermes release constraint is available.
 
-Obtain Whisper model assets explicitly into `R1_WHISPER_MODELS` (default `.build/whisper-models`); the runtime uses `local_files_only=True`. Obtain independently licensed Kokoro ONNX/voice assets, install `kokoro-onnx`, `onnxruntime`, `numpy`, `soundfile` in `R1_KOKORO_ROOT/venv`, and put `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `R1_KOKORO_ROOT` (default `.build/kokoro-audition`). This optional TTS environment is invoked using its Python with `-I`; OS `ffmpeg` with libmp3lame is needed. Model/dependency versions and redistribution rights require separate validation; no assets are bundled.
+### Default speech recognition: Cohere Transcribe 2 Nano
+
+The bridge uses local Nano (English, CPU) when `R1_STT_BACKEND` is unset. Provision the [pinned Q8_0 GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/blob/9a191d6b52e9f34aeb69411cb801c0ec4931f857/cohere-transcribe-2-nano-q8_0.gguf) and [CrispASR v0.8.57 Linux x86-64 Python archive](https://github.com/CrispStrobe/CrispASR/releases/tag/v0.8.57) separately. The pinned libraries require Linux x86-64 with glibc 2.35 or newer; other architectures and locally rebuilt libraries do not satisfy these pins. The bridge also needs NumPy (in `requirements.txt`), system `ffmpeg` for WAV conversion, and permission to run `unshare --net -- true` as the bridge account, including under your service manager. Do not run the bridge as root to bypass this requirement.
+
+Example from the repository root, as the bridge account:
+
+```sh
+unset R1_STT_BACKEND
+export R1_NANO_STT_ASSETS="$PWD/.state/nano-stt"
+(
+  set -eu
+  umask 077
+  mkdir -p "$R1_NANO_STT_ASSETS"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' 0
+  cd "$work"
+  curl -fLO https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.57/crispasr-python-linux-x86_64.tar.gz
+  printf '%s  %s\n' 86cd4983fafcb89c325d1e455df6293196168f132270e7d627ac378889575fb8 crispasr-python-linux-x86_64.tar.gz | sha256sum -c
+  curl -fLO https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/9a191d6b52e9f34aeb69411cb801c0ec4931f857/cohere-transcribe-2-nano-q8_0.gguf
+  printf '%s  %s\n' 190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037 cohere-transcribe-2-nano-q8_0.gguf | sha256sum -c
+  tar -xzf crispasr-python-linux-x86_64.tar.gz
+  for lib in libcrispasr.so libggml.so libggml-base.so libggml-cpu.so libgomp.so.1 libblas.so.3; do
+    cp -L "crispasr-python-linux-x86_64/crispasr/$lib" "$R1_NANO_STT_ASSETS/$lib"
+  done
+  mv cohere-transcribe-2-nano-q8_0.gguf "$R1_NANO_STT_ASSETS/"
+)
+```
+
+Keep the asset directory trusted and not writable by untrusted users. Persist the absolute path in the bridge environment. Normal startup verifies the files against pinned hashes and exits before binding if configuration or assets are missing or invalid. Nothing downloads or switches to Whisper at runtime. An optional end-to-end pre-bind probe uses `python -m bridge.nano_stt` with the same server arguments, your own synthetic `readiness-synthetic.wav` in the asset directory, and `R1_NANO_PROBE_SHA256` / `R1_NANO_PROBE_TEXT` (normalized lowercase English words).
+
+**Whisper opt-in:** Set `R1_STT_BACKEND=whisper` and explicitly provision the faster-whisper `base` model cache in `R1_WHISPER_MODELS` (default `.build/whisper-models` under the repo). The runtime uses `local_files_only=True`. Nano assets are not required in this mode.
+
+**Optional TTS:** Obtain independently licensed Kokoro ONNX/voice assets, install `kokoro-onnx`, `onnxruntime`, `numpy`, `soundfile` in `R1_KOKORO_ROOT/venv`, and put `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `R1_KOKORO_ROOT` (default `.build/kokoro-audition`). This TTS environment is invoked using its Python with `-I`; OS `ffmpeg` with libmp3lame is needed. Speech assets are not bundled; their license terms apply separately.
+
+### Device and server
 
 Provision locally (creates credentials: never commit or share output files):
 

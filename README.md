@@ -85,7 +85,7 @@ These are implemented source capabilities. Integrations need your own configurat
 | --- | --- | --- |
 | Native voice interface | Qt 5/QML UI, connection and turn status, scrollable transcript, new conversation, cancellation, and stoppable reply playback | Compatible Ubuntu Touch device, native build, microphone/audio support |
 | Tap-to-record | Explicit recording, capped at 30 seconds; cancel discards capture | A working device microphone; no always-listening mode |
-| Speech recognition | Local faster-whisper on the bridge; default English, CPU/int8 | Python dependencies and separately obtained Whisper model files |
+| Speech recognition | Local Cohere Transcribe 2 Nano by default (English, CPU); Whisper is opt-in | [Pinned Nano model and runtime setup](docs/SETUP.md#default-speech-recognition-cohere-transcribe-2-nano) on the bridge host |
 | Conversation | Server-side Codex adapter through Hermes credential-pool internals | A compatible, separately installed Hermes source tree and authorized Codex pool |
 | Spoken replies | Optional local Kokoro synthesis and FFmpeg encoding; text-only replies if TTS is unavailable | Separate TTS environment, ONNX/voice assets, and FFmpeg |
 | Home Assistant | Entity/service discovery, state reads, and discovered service calls; outcome readback where supported, including group-member checks for lights | Explicit enable flag, your HA origin, and a suitably scoped token |
@@ -107,7 +107,7 @@ R1 · Ubuntu Touch
           │ HTTPS + revocable device token
           ▼
 Your bridge host · Python / aiohttp / SQLite
-  local Whisper → Codex conversation → optional tool dispatch
+  local Nano STT → Codex conversation → optional tool dispatch
                          │
                          ├─ Home Assistant
                          ├─ SiYuan
