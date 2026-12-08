@@ -106,7 +106,7 @@ class ServiceCommandRearmTest {
  }
  @Test fun visibleProductionHandoffRetainsOwnerUntilCompletionAndOriginalDeadline() {
   val source=File("src/main/java/com/serexe/sarah/HeySarahListenerService.kt").readText()
-  val visible=source.substringAfter("val listenerOwner=session").substringBefore("} else if(AudioEligibility")
+  val visible=source.substringAfter("private fun newVisibleHandoff").substringBefore("private fun prepareNextModel")
   assertTrue(visible.contains("visibleCommand=handoff"));assertTrue(visible.contains("ServiceCommandCompletion("))
   assertTrue(visible.contains("AudioArbiter.idle()"));assertTrue(visible.contains("ServiceRearmPolicy.allowed("))
   assertTrue(visible.contains("current===listenerOwner"));assertTrue(visible.contains("{visibleCommand=null;rearmAfterCommand()}"))
@@ -115,7 +115,7 @@ class ServiceCommandRearmTest {
   assertTrue(source.contains("modelWarmup?.complete!=false"))
   assertTrue(source.contains("modelWarmup?.cancel()"))
   assertTrue(source.contains("prewarmed.take()"))
-  assertTrue(visible.contains("if(!handed) {visibleCommand=null;stage(\"fallback\");notifyWake();finishService()}"))
+  assertTrue(source.contains("if(!handed) {visibleCommand=null;stage(\"fallback\");notifyWake();finishService()}"))
   assertFalse(visible.contains("startForegroundService("));assertFalse(visible.contains("optedStart="))
   assertFalse(visible.contains("postDelayed(cutoff"))
  }

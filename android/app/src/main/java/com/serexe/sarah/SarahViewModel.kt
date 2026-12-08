@@ -25,7 +25,9 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
  private val rearmListener:()->Unit={},
  private val abortWindow:()->Unit={},
  private val awaitPollSlot:suspend ()->Unit={ResultPolling.awaitSlot()},
- private val localRecoveryTarget:ExactLocalRecoveryTarget=ExactLocalRecoveryTarget.installed()):AndroidViewModel(app) {
+ private val localRecoveryTarget:ExactLocalRecoveryTarget=ExactLocalRecoveryTarget.installed(),
+ private val manualHandoff:((VisibleCommandHandoff?)->Boolean)->Boolean={HeySarahListenerService.requestManual(it)},
+ private val releasePlayback:suspend (AudioPlayback)->Boolean={if(it is Playback) it.stopAndAwait() else {it.stop();true}}):AndroidViewModel(app) {
  constructor(app:Application):this(app,Vault(app),{url,token,ca->Bridge(url,token,ca)},{interrupted->Capture(app,interrupted,true)},{done->Playback(app,done)},CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate),Dispatchers.IO,{wake->AudioEligibility.allowed(app,wake)},{HeySarahListenerService.awaitIdle()},{HeySarahListenerService.start(app,true,true)},{HeySarahListenerService.stop(app)})
  data class Ui(val phase:String="disconnected",val status:String="Set up HTTPS bridge",val conversation:String?=null,val transcript:List<Pair<String,String>> = emptyList(),val hasConfig:Boolean=false,val confirmation:JSONObject?=null,val canCapture:Boolean=false,val responseText:String?=null)
  private val generation=AtomicLong()
@@ -61,6 +63,9 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
  private var foreground=false
  private var authenticated=false
  private var wakeCapture=false
+ private var manualPending=false
+ private fun manualListenerCommand()=manualWakeSwitching() && !wakeCapture && visibleHandoff!=null
+ private fun listenerCommand()=wakeCapture || manualListenerCommand() || manualPending
  private var visibleHandoff:VisibleCommandHandoff?=null
  private var leaseEpoch=OffscreenOwnership.epoch()
  private var healthState="idle"
@@ -77,8 +82,8 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
  internal fun diagnosticSnapshot(versionCode:Long):String {
   val u=_ui.value
   val (listenerAck,commandAck)=HeySarahListenerService.cleanupSnapshot()
-  val listener=HeySarahListenerService.status.value.takeIf {it in setOf("off","starting","Wake listening","hit","released","starting-command-mic","recording","recording-media-muted","uploading","polling","speaking","done","stopping","stopped","discarded","error","interrupted","uncertain","fallback","locked","cleanup-failed","confirmation-required","destroyed-cleanup-pending","cancelled") } ?: "other"
-  val phase=u.phase.takeIf {it in setOf("disconnected","ready","done","error","cancelled","uncertain","recording","finalizing","uploading","polling","playing","reply_audio_pending","confirming","creating","cancelling") } ?: "other"
+  val listener=HeySarahListenerService.status.value.takeIf {it in setOf("off","starting","Wake listening","handing-off","hit","released","starting-command-mic","recording","recording-media-muted","uploading","polling","speaking","finalizing","reply_audio_pending","cancelling","done","stopping","stopped","discarded","error","interrupted","uncertain","fallback","locked","cleanup-failed","confirmation-required","destroyed-cleanup-pending","cancelled") } ?: "other"
+  val phase=u.phase.takeIf {it in setOf("disconnected","ready","done","error","cancelled","uncertain","handing-off","recording","finalizing","uploading","polling","playing","reply_audio_pending","confirming","creating","cancelling") } ?: "other"
   return listOf("build=$versionCode",
    "requestServerError=${RequestDiagnostics.savedServerError(state)}",
    RequestDiagnostics.masked(state,"request","savedRequest"),
@@ -150,6 +155,10 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
  private fun show(phase:String,status:String,confirmation:JSONObject?=null) {
   if(phase=="uncertain" && visibleHandoff!=null) {wakeCapture=false;runCatching {abortWindow()}}
   state.put("phase",phase).put("status",status);save()
+  if(manualListenerCommand()) visibleHandoff?.let {
+   val stage=manualCommandStage(phase)
+   HeySarahListenerService.visibleStage(it,stage)
+  }
   _ui.value=Ui(phase,status,state.optString("conversation").takeIf {it.isNotEmpty()},messages(),bridge!=null,confirmation,authenticated && phase in setOf("ready","done","error","cancelled"),currentResponse)
  }
  private fun append(who:String,text:String) {
@@ -162,7 +171,9 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
   state.put("messages",kept);save();_ui.value=_ui.value.copy(transcript=messages())
  }
  private fun owner(g:Long,c:String,r:String):Boolean=foreground && !serviceBusy() && generation.get()==g && state.optString("conversation")==c && state.optString("request")==r
- private fun stopOperations() {
+ private fun stopOperations(resumeManualListener:Boolean=false) {
+  val pending=manualPending;manualPending=false
+  val manual=manualListenerCommand()
   followupTurn=null;followupCapture=false;followupParent=null
   val handoff=visibleHandoff;visibleHandoff=null
   val recording=captureJob;val mic=capture
@@ -171,13 +182,26 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
   job?.cancel();job=null;chunkCompletion?.cancel();chunkCompletion=null;mic?.stop();recording?.cancel();captureJob=null;mic?.discard();capture=null
   val playbackClosed=(playback as? Playback)?.stopAcknowledgement()
   if(playbackClosed==null) playback.stop()
-  if(wake) runCatching {abortWindow()}
-  if(handoff!=null) scope.launch {
-   if(CommandCleanup.await(recording,{(mic as? Capture)?.releaseComplete ?: true},
-     playbackClosed ?: java.util.concurrent.CompletableFuture.completedFuture(true))) handoff.complete(false)
+  if(!resumeManualListener && (wake || manual || pending)) runCatching {abortWindow()}
+  val cleanupGeneration=generation.get()
+  if(handoff!=null) {
+   // The service still owns this capability while native cleanup is pending.
+   // A 2.5s wait returning false must not orphan it forever: Stop can invalidate
+   // resumption, but eventual genuine cleanup must still acknowledge teardown.
+   val cleanup:suspend CoroutineScope.()->Unit={
+    val captureReleased={ (mic as? Capture)?.releaseComplete ?: true }
+    val closed=playbackClosed ?: java.util.concurrent.CompletableFuture.completedFuture(true)
+    val clean=CommandCleanup.observeRelease(recording,captureReleased,closed)
+    if(clean) handoff.complete(resumeManualListener && scope.isActive && foreground && authenticated &&
+     generation.get()==cleanupGeneration && commandEligible(false))
+   }
+   CommandCleanup.launchOwned(scope,cleanup)
   }
  }
  private fun stopVisibleCommand() {
+  // Revoke the callback before abortWindow re-enters service Stop. One user
+  // Stop must not dispatch the same server cancellation twice through recursion.
+  visibleHandoff?.onStop=null
   val phase=_ui.value.phase
   val remote=bridge;val turn=state.optString("turn")
   stopOperations()
@@ -188,13 +212,13 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
    return
   }
   when(phase) {
-   "recording","finalizing" -> show("ready","Recording discarded; nothing sent")
+   "handing-off","recording","finalizing" -> show("ready","Recording discarded; nothing sent")
    "uploading","polling","cancelling" -> show("uncertain","Command stopped. Check existing request; never resend.")
    "playing","reply_audio_pending" -> show("done","Playback stopped. Server work not cancelled.")
   }
  }
  private fun rearmIfEligible() {
-  val should=wakeCapture && foreground && authenticated && _ui.value.phase in setOf("done","error","cancelled") && commandEligible(true)
+  val should=(wakeCapture || manualListenerCommand()) && foreground && authenticated && _ui.value.phase in setOf("done","error","cancelled") && commandEligible(wakeCapture)
   val handoff=visibleHandoff;visibleHandoff=null;wakeCapture=false
   if(handoff!=null) handoff.complete(should) else if(should) runCatching {rearmListener()} // production rechecks visible, keyguard, opt-in deadline and audio lease
  }
@@ -229,7 +253,7 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
  fun onForeground() { foreground=true;if(HeySarahListenerService.status.value!="off") {
    _ui.value=_ui.value.copy(canCapture=false)
    if(HeySarahListenerService.status.value=="Wake listening" &&
-    (_ui.value.status=="Finishing background command" || leaseEpoch!=OffscreenOwnership.epoch())) syncAfterService()
+    (_ui.value.status=="Finishing background command" || leaseEpoch!=OffscreenOwnership.epoch() || manualWakeSwitching() && !authenticated)) syncAfterService()
   } else if(leaseEpoch!=OffscreenOwnership.epoch()) {_ui.value=_ui.value.copy(canCapture=false);syncAfterService()}
   else if(!authenticated) syncAfterService() }
  fun syncAfterService() {
@@ -240,15 +264,15 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
    if(bridge==null) {authenticated=false;_ui.value=if(state.length()==0) Ui() else Ui(phase="error",status="Secure storage unavailable");return}
    if(state.optString("phase") in setOf("uploading","recording","creating","cancelling","confirming","polling")) {state.put("phase","uncertain");save()}
    if(state.optBoolean("chunkInFlight") || state.optString("phase") in setOf("playing","reply_audio_pending") && state.has("request")) {state.put("phase","uncertain").put("status",interruptedPlaybackStatus());save()}
-   authenticated=false;restore();if(listenerOff) reconnect()}
+   authenticated=false;restore();if(listenerOff || manualWakeSwitching()) reconnect()}
   catch (_:OffscreenOwnership.LeaseHeld) {_ui.value=_ui.value.copy(status="Finishing background command",canCapture=false)}
   catch (_:Exception) {_ui.value=_ui.value.copy(phase="error",status="Secure storage unavailable",canCapture=false)}
  }
  fun onBackground() {
-  if(wakeCapture) abortWindow()
+  if(listenerCommand()) abortWindow()
   foreground=false;authenticated=false;stopOperations();_ui.value=_ui.value.copy(canCapture=false)
   if(OffscreenOwnership.held() || leaseEpoch!=OffscreenOwnership.epoch()) return
-  if (_ui.value.phase in setOf("recording","finalizing")) show("ready","Recording discarded when app left foreground")
+  if (_ui.value.phase in setOf("handing-off","recording","finalizing")) show("ready","Recording discarded when app left foreground")
   else if (_ui.value.phase in setOf("playing","reply_audio_pending")) show(if(state.has("request")) "uncertain" else "done","Playback stopped; completion unknown. Check existing request; never resend.")
   else if (_ui.value.phase in listOf("uploading","polling","creating","cancelling","confirming")) show("uncertain","Connection interrupted. Check existing request; no retry.")
  }
@@ -269,9 +293,13 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
    } catch (e:Exception) { if (foreground && generation.get()==g) _ui.value=_ui.value.copy(phase="error",status=safeError(e)) }
   }
  }
+ // Read-only health may authenticate the phone UI while KWS owns the recorder.
+ // It grants no capture capability, request retry, or state-mutation exception.
+ private fun healthBusy()=if(manualWakeSwitching() && HeySarahListenerService.status.value=="Wake listening" && visibleHandoff==null && !manualPending)
+  OffscreenOwnership.held() || leaseEpoch!=OffscreenOwnership.epoch() else manualBusy()
  fun reconnect() {
-  if (!foreground || manualBusy() || bridge==null) {
-   healthState=when { !foreground->"skippedBackground";manualBusy()->"skippedBusy";else->"skippedNoBridge" }
+  if (!foreground || healthBusy() || bridge==null) {
+   healthState=when { !foreground->"skippedBackground";healthBusy()->"skippedBusy";else->"skippedNoBridge" }
    return
   }
   if(_ui.value.phase in setOf("recording","finalizing")) {stopOperations();show("disconnected","Recording discarded for connection check")}
@@ -281,20 +309,47 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
   statusChecking=false;val g=generation.incrementAndGet();job?.cancel();healthGeneration=g;healthState="inflight";lastHealthFailure="none"
   job=scope.launch {try {
    val h=withContext(io) {bridge!!.health()}
-   if (foreground && !serviceBusy() && generation.get()==g) {
+   if (foreground && !healthBusy() && generation.get()==g) {
     if(h.optInt("protocol") !in 1..2 || !h.optBoolean("ready")) {healthState="notReady";_ui.value=_ui.value.copy(phase="disconnected",status="Bridge not ready",canCapture=false)}
-    else {healthState="succeeded";authenticated=true;val unresolved=state.optString("phase")=="uncertain";show(if(unresolved) "uncertain" else "ready",if(unresolved) state.optString("status","Outcome uncertain. Check existing request; never resend.") else state.optString("status").takeIf {state.optString("requestPhase")=="terminal"} ?: "Connected")}
+    else {
+     healthState="succeeded";authenticated=true
+     val unresolved=state.optString("phase")=="uncertain"
+     val status=if(unresolved) state.optString("status","Outcome uncertain. Check existing request; never resend.") else state.optString("status").takeIf {state.optString("requestPhase")=="terminal"} ?: "Connected"
+     if(manualWakeSwitching() && HeySarahListenerService.status.value=="Wake listening") {
+      val phase=if(unresolved) "uncertain" else state.optString("phase","ready")
+      _ui.value=_ui.value.copy(phase=phase,status=status,canCapture=!unresolved && phase in setOf("ready","done","error","cancelled"))
+     } else show(if(unresolved) "uncertain" else "ready",status)
+    }
    } else if(healthGeneration==g) healthState="ignored"
   } catch (e:CancellationException) {if(healthGeneration==g) healthState="canceled";throw e}
     catch (e:Exception) {if(healthGeneration==g) {healthState="failed";lastHealthFailure=healthFailure(e)};if(foreground && generation.get()==g) _ui.value=_ui.value.copy(phase=if(state.optString("phase")=="uncertain") "uncertain" else "disconnected",status="Connection check failed: ${safeError(e)}. ${if(state.optString("phase")=="uncertain") "Check existing request; never resend." else ""}",canCapture=false)} }
  }
- fun startCapture(fromWake:Boolean=false) = startCapture(fromWake,null)
+ fun startCapture(fromWake:Boolean=false) {
+  if(fromWake || HeySarahListenerService.status.value=="off") {startCapture(fromWake,null);return}
+  if(!manualWakeSwitching() || !manualTapAvailable(HeySarahListenerService.status.value) || !foreground || !authenticated ||
+   !_ui.value.canCapture || !commandEligible(false) || OffscreenOwnership.held() || leaseEpoch!=OffscreenOwnership.epoch()) return
+  val g=generation.get()
+  manualPending=true;show("handing-off","Releasing ${WakePhrase.display} microphone · Stop anytime")
+  val requested=manualHandoff {handoff ->
+   if(!manualPending || generation.get()!=g) false else {
+    manualPending=false
+    if(handoff==null) {show("ready","Wake handoff stopped; nothing recorded");false}
+    else {
+     // Listener/native ACK is necessary, not sufficient: recheck manual admission.
+     _ui.value=_ui.value.copy(phase="ready",canCapture=authenticated)
+     startCapture(false,handoff)
+     _ui.value.phase=="recording" && visibleHandoff===handoff
+    }
+   }
+  }
+  if(!requested && manualPending) {manualPending=false;show("ready","Wake handoff unavailable; nothing recorded")}
+ }
  private fun startCapture(fromWake:Boolean,handoff:VisibleCommandHandoff?,clarification:Boolean=false) {
-  if(!foreground || serviceBusy() && !fromWake || handoff!=null && !handoff.owned() ||
+  if(!foreground || serviceBusy() && !fromWake && handoff?.owned()!=true || handoff!=null && !handoff.owned() ||
    HeySarahListenerService.status.value!="off" && handoff==null || OffscreenOwnership.held() ||
    !authenticated || !_ui.value.canCapture && handoff?.owned()!=true || bridge==null ||
    _ui.value.phase !in listOf("ready","done","error","cancelled") || state.optString("conversation").isEmpty()) return
-  if(!commandEligible(fromWake)) return
+  if(!commandEligible(fromWake) || handoff!=null && !AudioArbiter.idle()) return
   if(clarification) {
    // Playback and first recording already completed. Do not call stopOperations:
    // it stops the same foreground service that owns this handoff and cancels this job.
@@ -306,24 +361,32 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
   if(c is Capture) {
    c.eligibility={commandEligible(fromWake) && (handoff?.owned() ?: true)}
    c.onMicReady={cue->scope.launch {
-    if(foreground && generation.get()==g && capture===c && _ui.value.phase=="recording")
+    if(foreground && generation.get()==g && capture===c && _ui.value.phase=="recording") {
+     if(manualListenerCommand()) visibleHandoff?.let {HeySarahListenerService.visibleStage(it,"recording")}
      _ui.value=_ui.value.copy(status=if(followupCapture) "Listening for your answer · 9 seconds · Stop anytime" else if(cue==MicReadyCueGate.Result.OUTPUT_MUTED)
       "Microphone recording · media output muted; no audible cue. Stop or discard anytime"
       else "Microphone recording · speak now; sends after an adaptive speech pause")
+    }
    }}
   }
   show("recording",if(clarification) "Listening for your answer · starting microphone · 9 seconds" else "Starting microphone · wait for cue; stop or discard anytime")
   captureJob=scope.launch {try {
    if(clarification) withTimeout(9_000L) {c.record()} else c.record()
    if(foreground && generation.get()==g && capture===c && _ui.value.phase=="recording") {
-    if(c.capped) {if(wakeCapture) abortWindow();c.discard();capture=null;show("ready","30-second limit reached. Recording discarded; tap again.")}
+    if(c.capped) {if(listenerCommand()) abortWindow();c.discard();capture=null;show("ready","30-second limit reached. Recording discarded; tap again.")}
     else if(c.endpointReached && c.speechDetected) send()
-    else {c.discard();capture=null;show("ready","Recording ended without speech; nothing sent");if(clarification) rearmIfEligible() else if(wakeCapture) abortWindow()}
+    else {c.discard();capture=null;show("ready","Recording ended without speech; nothing sent");if(clarification) rearmIfEligible() else if(listenerCommand()) abortWindow()}
    }
   } catch (_:TimeoutCancellationException) {if(foreground && generation.get()==g && _ui.value.phase=="recording") {c.discard();capture=null;show("ready","No answer heard; nothing sent");rearmIfEligible()}}
-    catch (_:Exception) {if(foreground && generation.get()==g && _ui.value.phase=="recording") {if(wakeCapture) abortWindow();c.discard();capture=null;show("error","Microphone interrupted or 16 kHz input unavailable")}} }
+    catch (_:Exception) {if(foreground && generation.get()==g && _ui.value.phase=="recording") {if(listenerCommand()) abortWindow();c.discard();capture=null;show("error","Microphone interrupted or 16 kHz input unavailable")}} }
  }
- fun discard() {if(_ui.value.phase=="recording") {if(wakeCapture) abortWindow();stopOperations();show("ready","Recording discarded")}}
+ fun discard() {if(_ui.value.phase=="recording") {
+  // Discard is not Stop. Only phone manual capture restores prior consent after ACK.
+  val resume=manualListenerCommand()
+  if(resume) visibleHandoff?.let {HeySarahListenerService.visibleStage(it,"discarded")}
+  if(!resume && wakeCapture) abortWindow()
+  stopOperations(resumeManualListener=resume);show("ready","Recording discarded")
+ }}
  fun send() {
   if (!foreground || OffscreenOwnership.held() || leaseEpoch!=OffscreenOwnership.epoch() || _ui.value.phase!="recording") return
   if(!commandEligible(wakeCapture)) {discard();return}
@@ -336,7 +399,7 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
    try {recordingJob?.join()} catch (_:CancellationException) {c.discard();return@launch}
    if(!foreground || serviceBusy() || OffscreenOwnership.held() || leaseEpoch!=OffscreenOwnership.epoch() || generation.get()!=g || capture!==c) {c.discard();return@launch}
    captureJob=null;capture=null
-   val wav=try { c.finish() } catch (_:Exception) {c.discard();show("error","Recording interrupted or too short; nothing sent");if(wakeCapture) abortWindow();return@launch}
+   val wav=try { c.finish() } catch (_:Exception) {c.discard();show("error","Recording interrupted or too short; nothing sent");if(listenerCommand()) abortWindow();return@launch}
    if(OffscreenOwnership.held() || !commandEligible(wakeCapture)) {c.discard();if(!OffscreenOwnership.held()) show("ready","Recording eligibility lost; nothing sent");return@launch}
    val conversation=state.getString("conversation");val request=Identity.new()
    val parent=if(followupCapture) followupParent ?: run {c.discard();show("ready","Clarification owner lost; nothing sent");rearmIfEligible();return@launch} else null
@@ -392,13 +455,20 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
       chunkCompletion=null;show("polling","Waiting for next spoken sentence")
       continue
      } catch(e:CancellationException) {throw e}
-       catch(e:Exception) {recordFailure("playback",e);chunkCompletion=null;playback.stop();wakeCapture=false;show("uncertain","Playback interrupted: ${safeError(e)}. Completion unknown; no replay. Check existing request.");return}
+       catch(e:Exception) {recordFailure("playback",e);retainCurrentAnswer(r);chunkCompletion=null;playback.stop();wakeCapture=false;show("uncertain","Playback interrupted: ${safeError(e)}. Completion unknown; no replay. Check existing request.");return}
     }
    }
    applyRow(row,g,c,r);if(row.optString("state") in listOf("done","error","cancelled","uncertain","confirming")) return
    delay(ResultPolling.delayMs(attempts))
   }
   if(owner(g,c,r)) {wakeCapture=false;abortWindow();show("uncertain","Polling limit reached. Check existing request later.")}
+ }
+ /** Audio failure cannot erase server-provided text or trigger a resend. */
+ private fun retainCurrentAnswer(request:String) {
+  val answer=currentResponse?.takeIf {it.isNotBlank()} ?: return
+  if(state.optString("shownReply")!=request) {
+   append("S.A.R.A.H",answer);state.put("shownReply",request);save()
+  }
  }
  private suspend fun handlePhoneAction(row:JSONObject,c:String,r:String,turn:String):Boolean {
   val action=row.optJSONObject("phone_action") ?: return true
@@ -447,7 +517,7 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
      val bytes=withContext(io) {bridge!!.audio(row.getString("id"))}
      responseTiming?.mark("audio_downloaded_ms")
      if(owner(g,c,r)) {beforePlayback();if(owner(g,c,r)) {playback.play(bytes);responseTiming?.mark("playback_prepared_ms");responseTiming?.let {state.put("responseTimings",it.snapshot(row.optJSONObject("timings")));save()};show("playing","Speaking · stop audio does not cancel work")}}
-    } catch (_:Exception) {if(owner(g,c,r)) {show("done","Reply text ready. Audio unavailable");if(wakeCapture) abortWindow()}}
+    } catch (_:Exception) {if(owner(g,c,r)) {show("done","Reply text ready. Audio unavailable");if(listenerCommand()) abortWindow()}}
    }
    "confirming" -> {
     wakeCapture=false;abortWindow()
@@ -567,7 +637,17 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
   job=scope.launch {try {
    val row=withContext(io) {bridge!!.cancel(turn)}
    if(owner(g,c,r)) {
-    if(row.optString("state")=="done") show("done","Speech stopped; completed actions not undone") else applyRow(row,g,c,r)
+    // A fast server terminal response is not native MediaPlayer/focus release.
+    // Keep the command capability until the real playback ACK arrives.
+    if(visibleHandoff!=null) {
+     val released=releasePlayback(playback)
+     if(!owner(g,c,r)) return@launch
+     if(!released) {show("uncertain","Playback cleanup not confirmed. No automatic restart or replay.");return@launch}
+    }
+    if(row.optString("state")=="done") {
+     show("done","Speech stopped; completed actions not undone")
+     if(visibleHandoff!=null) rearmIfEligible()
+    } else applyRow(row,g,c,r)
    }
   } catch(e:Exception) {if(owner(g,c,r)) show("uncertain","Cancel outcome uncertain. Check request; actions may have occurred.")}}
  }
@@ -598,6 +678,7 @@ class SarahViewModel internal constructor(app:Application,private val vault:Stat
   catch (_:Exception) {_ui.value=_ui.value.copy(phase="error",status="Secure storage reset failed; no plaintext recovery")}
  }
  fun routeInterrupted() {
+  if(manualPending) {stopOperations();show("ready","Handoff interrupted; nothing sent");return}
   if(serviceBusy()) return
   if (_ui.value.phase in setOf("recording","finalizing")) {stopOperations();show("ready","Recording interrupted; nothing sent")}
   else if (_ui.value.phase=="playing") stopAudio()

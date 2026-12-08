@@ -1,12 +1,12 @@
 # Android wake-word testing and customization
 
-**Source-level review option, not a runtime setting or a fixed assistant identity.** SARAH remains the app name. Phone keeps “Hey Sarah”; the Lenovo v67 review source uses **“Nova” only for testing**. A later preferred word or phrase can replace it in a new build, subject to the bundled keyword model's tokenizer and real acoustic testing. Arbitrary spoken words are **not** guaranteed to work. This documentation does not change installed apps, publish an APK, or promote a golden release.
+**Source-level review option, not a runtime setting or a fixed assistant identity.** SARAH remains the app name. Phone keeps “Hey Sarah”; the Lenovo 70 review source uses **“Nova” only for testing**. A later preferred word or phrase can replace it in a new build, subject to the bundled keyword model's tokenizer and real acoustic testing. Arbitrary spoken words are **not** guaranteed to work. This documentation does not change installed apps, publish an APK, or promote a golden release.
 
 ## Current review variants
 
 | Variant | Spoken/display phrase | Exact native result alias | Keyword asset | Noise suppression |
 | --- | --- | --- | --- | --- |
-| `phoneDebug` (ARM64) | Hey Sarah | `HEY_SARAH` | `app/src/main/assets/kws/keywords.txt` | Off |
+| `phoneDebug` (ARM64) | Hey Sarah | `HEY_SARAH` | `app/src/phone/assets/kws/keywords.txt` | Off |
 | `lenovoDebug` (ARMv7) | Nova (experimental) | `NOVA` | `app/src/lenovo/assets/kws/keywords.txt` | Lenovo-only trial, wake and command/follow-up recorders |
 
 Lenovo noise suppression attaches to each `AudioRecord` session where Android offers an enabled `NoiseSuppressor`; unavailable or failed creation/enable falls back to the existing microphone path. `enabled=true` is not evidence of audible improvement or a working vendor DSP. Release follows the recorder owner. No AEC/AGC, global audio policy, phone suppression or audio upload is added.

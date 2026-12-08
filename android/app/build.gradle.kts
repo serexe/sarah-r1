@@ -35,7 +35,8 @@ android {
  flavorDimensions += "device"
  productFlavors {
   create("phone") {
-   dimension = "device"; versionCode = 53; versionName = "0.1.53-phone-review"
+   dimension = "device"; versionCode = 69; versionName = "0.1.69-phone-core-isolation-review"
+   testInstrumentationRunner = "com.serexe.sarah.PhoneHandoffRunner"
    buildConfigField("String", "WAKE_PHRASE", "\"Hey Sarah\"")
    buildConfigField("String", "WAKE_RESULT_ALIAS", "\"HEY_SARAH\"")
    buildConfigField("float", "WAKE_KEYWORD_THRESHOLD", "0.25f")
@@ -44,7 +45,8 @@ android {
    ndk { abiFilters += "arm64-v8a" }
   }
   create("lenovo") {
-   dimension = "device"; versionCode = 67; versionName = "0.1.67-lenovo-nova-wake-review"
+   dimension = "device"; versionCode = 70; versionName = "0.1.70-lenovo-core-isolation-review"
+   testInstrumentationRunner = "com.serexe.sarah.LenovoCoreRunner"
    buildConfigField("String", "WAKE_PHRASE", "\"Nova\"")
    buildConfigField("String", "WAKE_RESULT_ALIAS", "\"NOVA\"")
    buildConfigField("float", "WAKE_KEYWORD_THRESHOLD", "0.24f")

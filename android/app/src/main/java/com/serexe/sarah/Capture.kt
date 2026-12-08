@@ -71,10 +71,10 @@ class Capture(private val context:Context,private val onInterrupted:()->Unit = {
    }
   } catch(e:Exception) { /* No release ACK if construction/release failed. */ throw e}
   recorder=r;buffer.reset();capped=false;endpointReached=false;endpoint=CommandEndpoint(SystemClock::elapsedRealtimeNanos)
-  var noise:NoiseSuppressionTrial?=null
+  var noise:RecorderEffect?=null
   try {
    if(stopping) return@withContext
-   if(BuildConfig.LENOVO_NOISE_TRIAL) noise=NoiseSuppressionTrial.attach(r.audioSessionId,"command")
+   noise=FlavorRecorderEffects.attach(r.audioSessionId,"command")
    val request=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
     .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
     .setOnAudioFocusChangeListener {if(it<=0 && !stopping) interrupt()}.build()

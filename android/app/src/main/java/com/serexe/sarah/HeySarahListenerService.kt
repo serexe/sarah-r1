@@ -27,11 +27,18 @@ class HeySarahListenerService:Service() {
  private var wakeLock:PowerManager.WakeLock?=null
  @Volatile private var command:OffscreenCommand?=null
  private var visibleCommand:VisibleCommandHandoff?=null
+ private val manualHandoff=ManualListenerHandoff()
+ private fun beginManual(callback:(VisibleCommandHandoff?)->Boolean):Boolean {
+  if(!manualWakeSwitching() || !visible || status.value!="Wake listening" || closed || teardown.stopped || teardown.destroyed ||
+   current!==session || !safe() || !AudioEligibility.allowed(this,false) ||
+   window?.valid(SystemClock.elapsedRealtime())!=true) return false
+  return manualHandoff.request(callback) {gate.hit()}.also {if(it) stage("handing-off")}
+ }
  @Volatile private var modelWarmup:ListenerModelWarmup<HeySarahKeywordEngine>?=null
  private var foregroundNotification:Notification?=null
  private var closed=false
  private val teardown=ServiceTeardown(
-  {session.stopListening();command?.stop();visibleCommand?.stop();modelWarmup?.cancel()},
+  {session.stopListening();manualHandoff.cancel();command?.stop();visibleCommand?.stop();modelWarmup?.cancel()},
   {worker==null && listenerCleanup.complete && session.released && modelWarmup?.complete!=false && command?.cleanupComplete!=false && (visibleCommand==null || (visibleCommand?.cleanupComplete==true && AudioArbiter.idle()))},
   {stopForeground(STOP_FOREGROUND_REMOVE);stopSelf()})
  private fun requestStop() {
@@ -90,7 +97,7 @@ class HeySarahListenerService:Service() {
  private fun listen() {
   val diagnostic=WakeCaptureDiagnostics()
   var recorder:AudioRecord?=null
-  var noise:NoiseSuppressionTrial?=null
+  var noise:RecorderEffect?=null
   var engine:HeySarahKeywordEngine?=null
   var focus:AudioFocusRequest?=null
   var failure:Exception?=null
@@ -126,7 +133,7 @@ class HeySarahListenerService:Service() {
    phaseAt=SystemClock.elapsedRealtime()
    val r=listenerCleanup.construct {AudioRecord(MediaRecorder.AudioSource.MIC,16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,maxOf(min,4096))}
    recorder=r;check(r.state==AudioRecord.STATE_INITIALIZED)
-   if(BuildConfig.LENOVO_NOISE_TRIAL) noise=NoiseSuppressionTrial.attach(r.audioSessionId,"wake")
+   noise=FlavorRecorderEffects.attach(r.audioSessionId,"wake")
    diagnostic.duration("recorderMs",SystemClock.elapsedRealtime()-phaseAt)
    recordingCallbackAttempted=true
    audio.registerAudioRecordingCallback(silenced,main)
@@ -197,21 +204,15 @@ class HeySarahListenerService:Service() {
    listenerCleanup.complete
   }, {safe() && window?.valid(SystemClock.elapsedRealtime())==true}, {
    dispatched=true
-   if(visible && getSystemService(PowerManager::class.java).isInteractive) {
+   if(manualHandoff.pending) {
+    val handed=manualHandoff.dispatch(listenerCleanup.complete && session.released,
+     visible && getSystemService(PowerManager::class.java).isInteractive && AudioEligibility.allowed(this,false)) {
+      prepareNextModel();newVisibleHandoff(manual=true)
+     }
+    if(!handed) finishService()
+   } else if(visible && getSystemService(PowerManager::class.java).isInteractive) {
     prepareNextModel()
-    val listenerOwner=session
-    var resolved=false
-    lateinit var handoff:VisibleCommandHandoff
-    val completion=ServiceCommandCompletion(
-     {handoff.cleanupComplete && listenerCleanup.complete && listenerOwner.released && AudioArbiter.idle() && !OffscreenOwnership.held()},
-     {ServiceRearmPolicy.allowed(current===listenerOwner && session===listenerOwner && !closed,
-      teardown.stopped,teardown.destroyed,optedStart,SystemClock.elapsedRealtime(),safe(),
-      AudioEligibility.allowed(this,true),resolved,persistent=true)}, {visibleCommand=null;rearmAfterCommand()}, {finishService()})
-    handoff=VisibleCommandHandoff(
-     {visibleCommand===handoff && current===listenerOwner && !closed && !teardown.stopped && !teardown.destroyed &&
-      window?.valid(SystemClock.elapsedRealtime())==true},
-     {resolved=it;completion.complete()})
-    visibleCommand=handoff
+    newVisibleHandoff(manual=false)
     val handed=AudioEligibility.allowed(this,true) && runCatching {onWake?.invoke()==true}.getOrDefault(false)
     if(!handed) {visibleCommand=null;stage("fallback");notifyWake();finishService()}
    } else if(AudioEligibility.allowed(this,true) && current===session && window?.valid(SystemClock.elapsedRealtime())==true) {
@@ -236,9 +237,26 @@ class HeySarahListenerService:Service() {
       window?.valid(SystemClock.elapsedRealtime())==true && safe() && AudioArbiter.idle() && rearmAfterCommand())) finishService()
    }
   }, {worker=null;stage("released")}).also {released ->
-   if(!released) {stage("cleanup-failed");return}
+   if(!released) {manualHandoff.cancel();stage("cleanup-failed");return}
   }
-  if(!dispatched) finishService()
+  if(!dispatched) {manualHandoff.cancel();finishService()}
+ }
+ private fun newVisibleHandoff(manual:Boolean):VisibleCommandHandoff {
+  val listenerOwner=session
+  var resolved=false
+  lateinit var handoff:VisibleCommandHandoff
+  val completion=ServiceCommandCompletion(
+   {handoff.cleanupComplete && listenerCleanup.complete && listenerOwner.released && AudioArbiter.idle() && !OffscreenOwnership.held()},
+   {ServiceRearmPolicy.allowed(current===listenerOwner && session===listenerOwner && !closed,
+    teardown.stopped,teardown.destroyed,optedStart,SystemClock.elapsedRealtime(),safe(),
+    AudioEligibility.allowed(this,true) && (!manual || visible),resolved,persistent=true)},
+   {visibleCommand=null;rearmAfterCommand()}, {finishService()})
+  handoff=VisibleCommandHandoff(
+   {visibleCommand===handoff && current===listenerOwner && !closed && !teardown.stopped && !teardown.destroyed &&
+    window?.valid(SystemClock.elapsedRealtime())==true},
+   {resolved=it;completion.complete()})
+  visibleCommand=handoff
+  return handoff
  }
  private fun prepareNextModel() {
   // No mic/lease. Construction overlaps request/playback only after prior native
@@ -328,6 +346,10 @@ class HeySarahListenerService:Service() {
  }
  companion object {
   // Read-only same-process cleanup evidence; null means no live service, not ACK true.
+  internal fun requestManual(callback:(VisibleCommandHandoff?)->Boolean):Boolean=instance?.beginManual(callback)==true
+  internal fun visibleStage(handoff:VisibleCommandHandoff,label:String) {
+   instance?.let {if(it.visibleCommand===handoff && handoff.owned()) it.stage(label)}
+  }
   internal fun visibleHandoff():VisibleCommandHandoff?=instance?.visibleCommand?.takeIf {it.owned()}
   internal fun cleanupSnapshot():Pair<Boolean?,Boolean?> = instance?.let {
    (it.listenerCleanup.complete && it.session.released) to it.command?.cleanupComplete

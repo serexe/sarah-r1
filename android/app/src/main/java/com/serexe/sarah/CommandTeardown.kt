@@ -8,6 +8,14 @@ internal object CommandCleanup {
  // Establish command try/finally before Stop can cancel a queued Main dispatch.
  fun launchOwned(scope:CoroutineScope,body:suspend CoroutineScope.()->Unit):Job =
   scope.launch(start=CoroutineStart.UNDISPATCHED) {body()}
+ /** Visible service capability remains owned until real release, even after a short
+  * caller budget or ViewModel cancellation. Observe only: never retry native/server work. */
+ suspend fun observeRelease(recording:Job?,captureReleased:()->Boolean,
+                            playbackClosed:CompletableFuture<Boolean>):Boolean = withContext(NonCancellable) {
+  recording?.join()
+  while(!playbackClosed.isDone) delay(10)
+  captureReleased() && runCatching {playbackClosed.get()}.getOrDefault(false)
+ }
  suspend fun await(recording:Job?, captureReleased:()->Boolean,
                    playbackClosed:CompletableFuture<Boolean>, timeoutMs:Long=2500, preparing:Job?=null):Boolean =
   withContext(NonCancellable) {

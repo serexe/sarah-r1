@@ -29,7 +29,11 @@ class OffscreenRemediationTest {
   assertTrue("muted stage missing from production emitter", "recording-media-muted" in emitted)
   val rejected=emitted.filter {runCatching {StageTrail.validate(it)}.isFailure}
   assertEquals("offscreen labels rejected by production stage validation", emptyList<String>(), rejected)
+  val followup=source.substringAfter("// No old request replay.").substringBefore("run(state,clarification=true,parent=turn)")
+  assertTrue("follow-up must use a fixed startup category before native readiness",followup.contains("stage(\"starting-command-mic\")"))
+  assertFalse(source.contains("stage(\"Listening for your answer\")"))
   assertThrows(IllegalArgumentException::class.java) {StageTrail.validate("unknown-stage")}
+  assertThrows(IllegalArgumentException::class.java) {StageTrail.validate("Listening for your answer")}
  }
  @Test fun cancelBeforeCommandDispatchStillRunsProductionFinallyAndRequiresNativeAck()=runBlocking {
   // Guard the production call site too: launchOwned's receiver is a CoroutineScope,
