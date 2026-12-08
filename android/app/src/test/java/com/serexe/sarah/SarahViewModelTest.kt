@@ -27,7 +27,7 @@ class SarahViewModelTest {
  private class Wire:BridgePort {
   var reports=0;var reportFailure:Exception?=null;var lastReport:JSONObject?=null
   override fun sendDiagnostics(payload:JSONObject):String {reports++;lastReport=payload;reportFailure?.let {throw it};return "ABCDEF012345ABCDEF012345"}
-  var healthy=true;var failure:Exception?=null;var posts=0;var lookups=0
+  var healthy=true;var failure:Exception?=null;var posts=0;var lookups=0;var lastLookupRequest:String?=null
   var childPosts=0;var childConversation:String?=null;var childParent:String?=null
   var creates=0;var cancels=0;var confirms=0;var lookupFailure:Exception?=null
   var onSubmit:(()->Unit)?=null
@@ -43,7 +43,7 @@ class SarahViewModelTest {
    row.put("id","t2").put("reply_expected",false).put("audio",false)
    return "t2"
   }
-  override fun lookup(request:String):JSONObject {lookups++;lookupFailure?.let {throw it};return row}
+  override fun lookup(request:String):JSONObject {lookups++;lastLookupRequest=request;lookupFailure?.let {throw it};return row}
   override fun poll(turn:String)=row
   override fun pollChunks(turn:String,after:Int):JSONObject {if(chunkMode && after==2) row.put("state","done");return row}
   override fun audioChunk(turn:String,seq:Int):ByteArray {chunks.add(seq);return byteArrayOf(1)}
@@ -319,7 +319,7 @@ class SarahViewModelTest {
    assertEquals(0,f.wire.posts)
   } finally {OffscreenOwnership.release(owner);HeySarahListenerService.status.value="off"}
  }
- @Test fun leaseReleaseThenWakeListeningRestoresResolvedResultButBlocksManualCapture() {
+ @Test fun leaseReleaseThenWakeListeningRestoresResolvedResultAndRequiresServiceHandoff() {
   val owner=Any();assertTrue(OffscreenOwnership.acquire(owner))
   HeySarahListenerService.status.value="speaking"
   val f=fixture(guardedStore=true)
@@ -333,10 +333,10 @@ class SarahViewModelTest {
    assertEquals("done",f.vm.ui.value.phase)
    assertEquals("c1",f.vm.ui.value.conversation)
    assertEquals(listOf("S.A.R.A.H" to "reply"),f.vm.ui.value.transcript)
-   assertFalse(f.vm.ui.value.canCapture)
+   assertEquals(manualWakeSwitching(),f.vm.ui.value.canCapture);assertEquals(0,f.memory.writes)
    f.vm.startCapture();f.vm.send();f.vm.confirm(true)
    assertEquals(0,f.captureStarts());assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms)
-   assertEquals(0,f.memory.writes);assertEquals(0,f.rearms())
+   assertEquals(0,f.rearms())
    HeySarahListenerService.status.value="off"
    assertTrue(f.vm.ui.value.canCapture) // Off still performs authenticated recovery.
    assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms)
@@ -354,15 +354,30 @@ class SarahViewModelTest {
    assertTrue(f.vm.ui.value.status.contains("never resend"))
    assertEquals("c1",f.vm.ui.value.conversation)
    assertFalse(f.vm.ui.value.canCapture);assertNull(f.vm.ui.value.confirmation)
-   f.vm.startCapture();f.vm.send();f.vm.confirm(true);f.vm.checkExisting();f.vm.reconnect()
-   assertEquals(request,f.memory.value.getString("request"))
+   // Neither a tap nor health authentication resolves an uncertain admission.
+   f.vm.startCapture();f.vm.send();f.vm.confirm(true);f.vm.reconnect()
+   assertEquals(request,f.memory.value.getString("request"));assertEquals("",f.memory.value.getString("turn"))
    assertEquals("uncertain",f.memory.value.getString("phase"))
    assertEquals(0,f.captureStarts());assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms);assertEquals(0,f.wire.lookups)
    assertEquals(0,f.memory.writes);assertEquals(0,f.rearms())
+   // Explicit GET is permitted while wake listening, but nonterminal readback stays blocked.
+   f.wire.row.put("state","uncertain");f.vm.checkExisting()
+   assertEquals(1,f.wire.lookups);assertEquals(request,f.wire.lastLookupRequest)
+   assertEquals("uncertain",f.vm.ui.value.phase);assertEquals("uncertain",f.memory.value.getString("phase"))
+   assertFalse(f.vm.ui.value.canCapture);assertEquals(request,f.memory.value.getString("request"))
+   assertEquals("t1",f.memory.value.getString("turn"));assertEquals("c1",f.memory.value.getString("conversation"))
+   assertEquals("status",f.memory.value.getString("requestPhase"))
    HeySarahListenerService.status.value="off"
    assertEquals("uncertain",f.vm.ui.value.phase);assertFalse(f.vm.ui.value.canCapture)
-   assertEquals(request,f.memory.value.getString("request"))
-   assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms);assertEquals(0,f.wire.lookups)
+   // A matching terminal receipt deliberately returns Ready, retaining all owner IDs.
+   f.wire.row.put("state","done");f.vm.checkExisting()
+   assertEquals(2,f.wire.lookups);assertEquals(request,f.wire.lastLookupRequest)
+   assertEquals("ready",f.vm.ui.value.phase);assertEquals("ready",f.memory.value.getString("phase"))
+   assertTrue(f.vm.ui.value.canCapture);assertTrue(f.vm.ui.value.status.contains("Request finished. Audio not replayed."))
+   assertEquals(request,f.memory.value.getString("request"));assertEquals("t1",f.memory.value.getString("turn"))
+   assertEquals("terminal",f.memory.value.getString("requestPhase"));assertEquals("c1",f.memory.value.getString("conversation"))
+   assertEquals(0,f.captureStarts());assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms)
+   assertEquals(0,f.wire.cancels);assertEquals(0,f.wire.creates);assertEquals(0,f.sound.played);assertTrue(f.wire.chunks.isEmpty())
   } finally {f.vm.onBackground();OffscreenOwnership.release(owner);HeySarahListenerService.status.value="off"}
  }
  @Test fun leaseReleaseThenWakeListeningWhileBackgroundedRestoresOnResume() {
@@ -376,7 +391,7 @@ class SarahViewModelTest {
    assertNull(f.vm.ui.value.conversation)
    f.vm.onForeground()
    assertEquals("done",f.vm.ui.value.phase);assertEquals("c1",f.vm.ui.value.conversation)
-   assertFalse(f.vm.ui.value.canCapture);f.vm.startCapture()
+   assertEquals(manualWakeSwitching(),f.vm.ui.value.canCapture);f.vm.startCapture()
    assertEquals(0,f.captureStarts());assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms)
   } finally {f.vm.onBackground();OffscreenOwnership.release(owner);HeySarahListenerService.status.value="off"}
  }
@@ -392,7 +407,7 @@ class SarahViewModelTest {
    assertNull(f.vm.ui.value.conversation);assertFalse(f.vm.ui.value.canCapture)
    OffscreenOwnership.release(owner)
    assertEquals("done",f.vm.ui.value.phase);assertEquals("c1",f.vm.ui.value.conversation)
-   assertFalse(f.vm.ui.value.canCapture);f.vm.startCapture()
+   assertEquals(manualWakeSwitching(),f.vm.ui.value.canCapture);f.vm.startCapture()
    assertEquals(0,f.captureStarts());assertEquals(0,f.wire.posts);assertEquals(0,f.wire.confirms)
   } finally {f.vm.onBackground();OffscreenOwnership.release(owner);HeySarahListenerService.status.value="off"}
  }
@@ -560,13 +575,22 @@ class SarahViewModelTest {
    mics[0].end.complete(Unit);delay(50)
    assertEquals("playing",vm.ui.value.phase);assertEquals(1,mics.size)
    sound.finish();delay(30)
-   assertEquals(2,mics.size);assertEquals("recording",vm.ui.value.phase)
-   assertTrue(vm.ui.value.status.startsWith("Listening for your answer"))
-   assertEquals(0,completed);assertEquals(1,wire.posts)
-   valid=false;handoff.stop();delay(50)
-   assertTrue(serviceStops>0)
-   assertTrue(mics[1].discarded);assertEquals(1,completed);assertFalse(resolved)
-   mics[1].end.complete(Unit);delay(20)
+   if(BuildConfig.CLARIFICATION_FOLLOWUP) {
+    assertEquals(2,mics.size);assertEquals("recording",vm.ui.value.phase)
+    assertTrue(vm.ui.value.status.startsWith("Listening for your answer"))
+    assertEquals(0,completed);assertEquals(1,wire.posts)
+    valid=false;handoff.stop();delay(50)
+    assertTrue(serviceStops>0)
+    assertTrue(mics[1].discarded);assertEquals(1,completed);assertFalse(resolved)
+    mics[1].end.complete(Unit);delay(20)
+   } else {
+    // PHONE must finish the original reply once, never open a follow-up recorder.
+    assertEquals("phone",BuildConfig.FLAVOR);assertEquals("done",vm.ui.value.phase)
+    assertEquals(1,mics.size);assertTrue(mics.single().joined)
+    assertEquals(1,completed);assertTrue(resolved);assertEquals(0,serviceStops)
+    valid=false;handoff.stop();sound.finish();handoff.complete(true);delay(20)
+    assertEquals(1,mics.size);assertEquals(1,completed);assertTrue(resolved)
+   }
    assertEquals(1,wire.posts);assertEquals(0,wire.childPosts)
   } finally {valid=false;vm.onBackground();HeySarahListenerService.status.value="off"}
  }
@@ -584,14 +608,26 @@ class SarahViewModelTest {
    mics[0].end.complete(Unit);delay(50)
    assertEquals("playing",vm.ui.value.phase);assertEquals(1,mics.size)
    sound.finish();delay(30)
-   assertEquals("recording",vm.ui.value.phase);assertEquals(2,mics.size)
-   assertEquals(0,serviceStops);assertTrue(handoff.owned());assertEquals(0,completed)
-   mics[1].end.complete(Unit);delay(50)
-   assertEquals(0,serviceStops);assertEquals(1,wire.posts);assertEquals(1,wire.childPosts)
-   assertEquals("c1",wire.childConversation);assertEquals("t1",wire.childParent)
-   assertEquals("c1",memory.value.getString("conversation"));assertEquals("t2",memory.value.getString("turn"))
-   assertEquals(1,completed);assertEquals("done",vm.ui.value.phase)
-   sound.finish();delay(20);assertEquals(1,wire.childPosts);assertEquals(2,mics.size)
+   if(BuildConfig.CLARIFICATION_FOLLOWUP) {
+    assertEquals("recording",vm.ui.value.phase);assertEquals(2,mics.size)
+    assertEquals(0,serviceStops);assertTrue(handoff.owned());assertEquals(0,completed)
+    mics[1].end.complete(Unit);delay(50)
+    assertEquals(0,serviceStops);assertEquals(1,wire.posts);assertEquals(1,wire.childPosts)
+    assertEquals("c1",wire.childConversation);assertEquals("t1",wire.childParent)
+    assertEquals("c1",memory.value.getString("conversation"));assertEquals("t2",memory.value.getString("turn"))
+    assertEquals(1,completed);assertEquals("done",vm.ui.value.phase)
+    sound.finish();delay(20);assertEquals(1,wire.childPosts);assertEquals(2,mics.size)
+   } else {
+    assertEquals("phone",BuildConfig.FLAVOR);assertEquals("done",vm.ui.value.phase)
+    assertEquals(1,mics.size);assertEquals(1,completed);assertFalse(handoff.owned())
+    assertEquals(1,wire.posts);assertEquals(0,wire.childPosts);assertEquals(0,serviceStops)
+    assertNull(wire.childConversation);assertNull(wire.childParent)
+    assertEquals("c1",memory.value.getString("conversation"));assertEquals("t1",memory.value.getString("turn"))
+    val request=memory.value.getString("request")
+    sound.finish();handoff.complete(true);delay(20)
+    assertEquals(1,completed);assertEquals(1,mics.size);assertEquals(0,wire.childPosts)
+    assertEquals(1,wire.posts);assertEquals(request,memory.value.getString("request"))
+   }
   } finally {valid=false;vm.onBackground();HeySarahListenerService.status.value="off"}
  }
  @Test fun ordinaryReplyMarkerFalseDoesNotReopenAfterSpeech()=runBlocking {
@@ -614,10 +650,17 @@ class SarahViewModelTest {
   try {
    vm.onForeground();HeySarahListenerService.status.value="released";assertTrue(vm.acceptWake(handoff))
    mics[0].end.complete(Unit);delay(50);sound.finish();delay(30)
-   assertEquals(2,mics.size);assertEquals(0,completed)
-   withTimeout(11_000) {while(completed==0) delay(100)}
-   assertTrue(mics[1].joined);assertTrue(mics[1].discarded)
-   assertEquals(1,wire.posts);assertEquals(1,completed)
+   if(BuildConfig.CLARIFICATION_FOLLOWUP) {
+    assertEquals(2,mics.size);assertEquals(0,completed)
+    withTimeout(11_000) {while(completed==0) delay(100)}
+    assertTrue(mics[1].joined);assertTrue(mics[1].discarded)
+   } else {
+    assertEquals("phone",BuildConfig.FLAVOR);assertEquals("done",vm.ui.value.phase)
+    assertEquals(1,mics.size);assertTrue(mics.single().joined);assertEquals(1,completed)
+    sound.finish();handoff.complete(true);delay(30)
+    assertEquals(1,mics.size);assertEquals(0,wire.childPosts)
+   }
+   assertEquals(1,wire.posts);assertEquals(1,completed);assertEquals(0,wire.childPosts)
   } finally {vm.onBackground();HeySarahListenerService.status.value="off"}
  }
  @Test fun visibleStopInvalidatesOwnerAndWaitsForCaptureFinally()=runBlocking {
@@ -776,8 +819,47 @@ class SarahViewModelTest {
   f.wire.onSubmit={throw IOException("response lost")};f.mic.end.complete(Unit)
   assertEquals(1,f.wire.posts);assertEquals(1,f.mic.finished)
   assertEquals("uncertain",f.vm.ui.value.phase);assertTrue(f.memory.value.has("request"))
-  f.vm.checkExisting();assertEquals(1,f.wire.lookups);assertEquals(1,f.wire.posts)
-  assertEquals("done",f.vm.ui.value.phase)
+  val request=f.memory.value.getString("request")
+  assertTrue(Identity.valid(request));assertEquals("",f.memory.value.getString("turn"))
+  assertEquals("uncertain",f.memory.value.getString("phase"));assertEquals("submit",f.memory.value.getString("requestPhase"))
+  f.vm.startCapture();f.vm.send();assertEquals(1,f.captureStarts());assertEquals(1,f.wire.posts)
+  f.vm.checkExisting();assertEquals(1,f.wire.lookups);assertEquals(request,f.wire.lastLookupRequest)
+  // Terminal owner-bound lookup is a read-only recovery, not normal audio completion.
+  assertEquals("ready",f.vm.ui.value.phase);assertEquals("ready",f.memory.value.getString("phase"))
+  assertTrue(f.vm.ui.value.canCapture);assertTrue(f.vm.ui.value.status.contains("Request finished. Audio not replayed."))
+  assertEquals(request,f.memory.value.getString("request"));assertEquals("t1",f.memory.value.getString("turn"))
+  assertEquals("c1",f.memory.value.getString("conversation"));assertEquals("terminal",f.memory.value.getString("requestPhase"))
+  assertEquals(0,f.memory.value.getInt("audioNext"));assertFalse(f.memory.value.getBoolean("chunkInFlight"))
+  assertEquals(1,f.captureStarts());assertEquals(1,f.wire.posts);assertEquals(1,f.mic.finished)
+  assertEquals(0,f.sound.played);assertTrue(f.wire.chunks.isEmpty());assertEquals(0,f.wire.confirms);assertEquals(0,f.wire.cancels)
+  f.vm.reconnect();assertEquals(1,f.wire.lookups);assertEquals(1,f.wire.posts);assertEquals(request,f.memory.value.getString("request"))
+  assertEquals("ready",f.vm.ui.value.phase);assertEquals("terminal",f.memory.value.getString("requestPhase"))
+  f.vm.onBackground()
+ }
+ @Test fun explicitRecoveryKeepsUnknownOrMismatchedOwnerBlockedWithoutReplay() {
+  for(kind in listOf("nonterminal","unknown","conversation","turn")) {
+   val request=Identity.new()
+   val f=fixture(persisted("uncertain").put("request",request).put("turn","t1").put("audioNext",2).put("chunkInFlight",true))
+   try {
+    f.vm.onForeground()
+    when(kind) {
+     "nonterminal"->f.wire.row.put("state","thinking")
+     "unknown"->f.wire.row.put("state","unrecognized-state")
+     "conversation"->f.wire.row.put("conversation","c2")
+     "turn"->f.wire.row.put("id","t-other")
+    }
+    f.vm.checkExisting()
+    assertEquals(1,f.wire.lookups);assertEquals(request,f.wire.lastLookupRequest)
+    assertEquals("uncertain",f.vm.ui.value.phase);assertEquals("uncertain",f.memory.value.getString("phase"))
+    assertFalse(f.vm.ui.value.canCapture);assertEquals(request,f.memory.value.getString("request"))
+    assertEquals("c1",f.memory.value.getString("conversation"));assertEquals("t1",f.memory.value.getString("turn"))
+    assertNotEquals("terminal",f.memory.value.optString("requestPhase"))
+    assertEquals(2,f.memory.value.getInt("audioNext"));assertTrue(f.memory.value.getBoolean("chunkInFlight"))
+    f.vm.startCapture();f.vm.send();f.vm.confirm(true)
+    assertEquals(0,f.captureStarts());assertEquals(0,f.wire.posts);assertEquals(0,f.wire.childPosts)
+    assertEquals(0,f.sound.played);assertTrue(f.wire.chunks.isEmpty());assertEquals(0,f.wire.confirms);assertEquals(0,f.wire.cancels)
+   } finally {f.vm.onBackground();HeySarahListenerService.status.value="off"}
+  }
  }
  @Test fun staleReplyAndBackgroundCaptureNeverSubmit() {
   val f=fixture();f.vm.onForeground();f.vm.startCapture();f.vm.onBackground()

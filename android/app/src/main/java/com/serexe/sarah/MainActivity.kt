@@ -124,7 +124,7 @@ class MainActivity:ComponentActivity() {
  LaunchedEffect(listener) {if(listener=="off") vm.syncAfterService()}
  var listenerConsent by remember {mutableStateOf(false)}
  var listenerPermissionReady by remember {mutableStateOf(false)}
- val mic=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if(granted && HeySarahListenerService.status.value=="off") {permissionDenied=false;vm.startCapture()} else permissionDenied=true }
+ val mic=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> permissionDenied=!granted;if(granted && manualTapAvailable(HeySarahListenerService.status.value)) vm.startCapture() }
  val listenerPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
   // Android may deliver this before onResume/reconnect. Never drop or replay a start
   // across that boundary: permission grant requires a new visible confirmation.
@@ -232,86 +232,18 @@ class MainActivity:ComponentActivity() {
    ui.status.startsWith("Server: acting") -> "Working"
    else -> "Waiting for Sarah"
   }
+  "handing-off" -> "Switching microphone"
   "finalizing","uploading" -> "Sending"
   "reply_audio_pending" -> "Preparing audio"
   "confirming" -> "Confirmation needed"
   "cancelling" -> "Stopping"
-  "ready","done","cancelled" -> if(ui.canCapture) "Ready" else "Not connected"
+  "ready","done","cancelled" -> if(manualWakeSwitching() && listener=="Wake listening" && ui.canCapture) "Waiting for ${WakePhrase.display}" else if(ui.canCapture) "Ready" else "Not connected"
   "error" -> "Needs attention"
   "uncertain" -> "Outcome uncertain"
   else -> "Connecting"
  }
- if(BuildConfig.FLAVOR=="lenovo") {
-  LenovoResponseScreen(ui,listener,vm,state,expanded,{expanded=!expanded},onSettings,onListener,onStopListener,onMic,denied,onPermissions,
-   counting,ringing,localTimers.second,scheduleReadError,alertError,{alertError=it},scope,context)
- } else {
- Column(Modifier.fillMaxSize()) {
-  Row(Modifier.fillMaxWidth().padding(start=24.dp,end=12.dp,top=12.dp),verticalAlignment=Alignment.CenterVertically) {
-   Column(Modifier.weight(1f)) {
-    Text("SARAH",style=MaterialTheme.typography.titleMedium,letterSpacing=2.sp)
-    Text(if(ui.canCapture) "● Connected" else if(ui.phase in setOf("recording","finalizing","uploading","polling","reply_audio_pending","playing","confirming","cancelling")) "Voice session" else "○ Connection needs attention",style=MaterialTheme.typography.labelSmall,color=Color(0xffb9b1c7))
-   }
-   TextButton(onClick=onSettings,modifier=Modifier.sizeIn(minWidth=48.dp,minHeight=48.dp).semantics {contentDescription="Connection and settings"}) {Text("⚙",fontSize=24.sp)}
-  }
-  if(scheduleReadError) Text("Local timers unavailable. Existing timer state not confirmed.",modifier=Modifier.fillMaxWidth().padding(horizontal=24.dp),style=MaterialTheme.typography.bodySmall)
-  if(counting.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal=24.dp,vertical=4.dp)) {
-   Text("Current timers",style=MaterialTheme.typography.labelLarge)
-   Column(Modifier.fillMaxWidth().heightIn(max=190.dp).verticalScroll(rememberScrollState())) {
-    counting.forEach {entry ->
-     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-      Column(Modifier.weight(1f)) {
-       Text(entry.title,maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodyMedium)
-       Text(if(!entry.scheduled) "Scheduling pending · ${TimerCountdown.remaining(entry.dueMillis,localTimers.second)}"
-        else TimerCountdown.remaining(entry.dueMillis,localTimers.second),style=MaterialTheme.typography.labelMedium)
-      }
-      TextButton(onClick={scope.launch {
-       alertError=withContext(Dispatchers.IO) {runCatching {localSchedule(context).cancel(entry.id,kind="timer")}.getOrDefault(false).not()}
-      }},modifier=Modifier.sizeIn(minWidth=48.dp,minHeight=48.dp)) {Text("Cancel")}
-     }
-    }
-   }
-  }
-  if(ringing.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal=24.dp,vertical=8.dp)) {
-   Text("Local alert ringing",style=MaterialTheme.typography.labelLarge)
-   ringing.forEach {entry ->
-    Button(onClick={scope.launch {
-     alertError=withContext(Dispatchers.IO) {runCatching {localSchedule(context).dismiss(entry.id)}.getOrDefault(false).not()}
-    }},modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) {
-     Text("■ Stop ${entry.kind} · ${entry.title.take(40)}",maxLines=2,overflow=TextOverflow.Ellipsis)
-    }
-   }
-  }
-  if(alertError) Text("Local stop not confirmed. Check current timers or notification; do not repeat uncertain writes.",modifier=Modifier.fillMaxWidth().padding(horizontal=24.dp),style=MaterialTheme.typography.bodySmall)
-  BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal=24.dp,vertical=8.dp)) {
-   val actionMaxHeight=maxHeight*.70f
-   Column(Modifier.fillMaxSize(),horizontalAlignment=Alignment.CenterHorizontally) {
-    Text(state,color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleSmall)
-    CompanionWaveform(ui.phase,vm,Modifier.weight(1f).fillMaxWidth())
-    // Only exceptional/large-font action content scrolls. No outer screen scrolling.
-    Column(Modifier.widthIn(max=340.dp).heightIn(max=actionMaxHeight).verticalScroll(rememberScrollState())) {
-     if(ui.phase in setOf("error","uncertain","ready")) Text(ui.status,style=MaterialTheme.typography.bodySmall)
-     ActionPanel(ui,vm,onMic,denied,onPermissions)
-     if(ui.phase in setOf("finalizing","uploading","reply_audio_pending","cancelling","creating")) {
-      OutlinedButton(onClick={},enabled=false,modifier=Modifier.heightIn(min=48.dp)) {Text("■ Stop unavailable during $state")}
-     }
-    }
-   }
-  }
-  Surface(shape=RoundedCornerShape(topStart=26.dp,topEnd=26.dp),color=MaterialTheme.colorScheme.surface) {
-   Column(Modifier.fillMaxWidth().padding(horizontal=24.dp,vertical=8.dp)) {
-    TextButton(onClick={expanded=!expanded},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) {
-     Text("History",modifier=Modifier.weight(1f),textAlign=TextAlign.Start)
-     Text(if(expanded) "⌄" else "›")
-    }
-    HorizontalDivider(color=Color(0xff393143))
-    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-     TextButton(onClick=if(listener=="off") onListener else onSettings,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {Text("“${WakePhrase.display}”",modifier=Modifier.weight(1f),textAlign=TextAlign.Start);Text(if(listener=="off") "Off  ›" else "$listener  ›")}
-     if(listener!="off") TextButton(onClick=onStopListener,modifier=Modifier.heightIn(min=48.dp)) {Text("Stop microphone")}
-    }
-   }
-  }
- }
- }
+ FlavorResponseScreen(ui,listener,vm,state,expanded,{expanded=!expanded},onSettings,onListener,onStopListener,onMic,denied,onPermissions,
+  counting,ringing,localTimers.second,scheduleReadError,alertError,{alertError=it},scope,context)
  if(expanded) Dialog(onDismissRequest={expanded=false}) {
   Surface(shape=RoundedCornerShape(24.dp),modifier=Modifier.fillMaxWidth().fillMaxHeight(.8f)) {
    Column(Modifier.padding(16.dp)) {
@@ -327,86 +259,6 @@ class MainActivity:ComponentActivity() {
      } }
      item {Text(ui.status,style=MaterialTheme.typography.bodySmall)}
     }
-   }
-  }
- }
-}
-/** Lenovo-only A2: the phone retains its previous screen and controls. */
-@Composable private fun LenovoResponseScreen(
- ui:SarahViewModel.Ui,listener:String,vm:SarahViewModel,state:String,expanded:Boolean,onHistory:()->Unit,
- onSettings:()->Unit,onListener:()->Unit,onStopListener:()->Unit,onMic:()->Unit,
- denied:Boolean,onPermissions:()->Unit,counting:List<ScheduleEntry>,ringing:List<ScheduleEntry>,
- now:Long,scheduleReadError:Boolean,alertError:Boolean,onAlertError:(Boolean)->Unit,
- scope:kotlinx.coroutines.CoroutineScope,context:Context
-) {
- val lavender=MaterialTheme.colorScheme.primary
- val caption=ui.responseText
- // Server returns the whole answer before chunk playback, not a text stream.
- // Reveal advances only while the real MediaPlayer position advances. This is
- // deliberately approximate pacing, NOT word/audio alignment.
- var playedMs by remember(caption) {mutableLongStateOf(0L)}
- LaunchedEffect(ui.phase,caption) {
-  if(ui.phase=="playing" && !caption.isNullOrBlank()) {
-   var previous=0
-   while(true) {
-    val position=vm.playbackPositionMs()
-    if(position>previous) playedMs+=(position-previous).toLong()
-    previous=position
-    delay(80)
-   }
-  }
- }
- val visibleAnswer=when {
-  caption.isNullOrBlank()->null
-  ui.phase in setOf("playing","polling")->caption.take((playedMs*18L/1000L).coerceIn(0L,caption.length.toLong()).toInt())
-  else->caption
- }
- Column(Modifier.fillMaxSize()) {
-  Row(Modifier.fillMaxWidth().padding(start=24.dp,end=12.dp,top=8.dp),verticalAlignment=Alignment.CenterVertically) {
-   Text("SARAH",style=MaterialTheme.typography.titleMedium,letterSpacing=2.sp,modifier=Modifier.weight(1f))
-   TextButton(onClick=onSettings,modifier=Modifier.sizeIn(minWidth=48.dp,minHeight=48.dp).semantics {contentDescription="Connection and settings"}) {Text("⚙",fontSize=24.sp)}
-  }
-  if(scheduleReadError) Text("Local timers unavailable. Existing timer state not confirmed.",modifier=Modifier.padding(horizontal=20.dp),style=MaterialTheme.typography.bodySmall)
-  if(counting.isNotEmpty() || ringing.isNotEmpty()) Column(Modifier.fillMaxWidth().heightIn(max=142.dp).verticalScroll(rememberScrollState()).padding(horizontal=20.dp)) {
-   counting.forEach {entry-> Row(verticalAlignment=Alignment.CenterVertically) {
-    Text("${entry.title} · ${TimerCountdown.remaining(entry.dueMillis,now)}",modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
-    TextButton(onClick={scope.launch {onAlertError(withContext(Dispatchers.IO) {runCatching {localSchedule(context).cancel(entry.id,kind="timer")}.getOrDefault(false).not()})}},modifier=Modifier.sizeIn(minWidth=48.dp,minHeight=48.dp)) {Text("Cancel")}
-   }}
-   ringing.forEach {entry->Button(onClick={scope.launch {onAlertError(withContext(Dispatchers.IO) {runCatching {localSchedule(context).dismiss(entry.id)}.getOrDefault(false).not()})}},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) {Text("■ Stop ${entry.kind} · ${entry.title.take(40)}",maxLines=1)}}
-  }
-  if(alertError) Text("Local stop not confirmed. Check current timers; do not repeat uncertain writes.",modifier=Modifier.padding(horizontal=20.dp),style=MaterialTheme.typography.bodySmall)
-  Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal=22.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-   Text(state,color=lavender,style=MaterialTheme.typography.titleSmall,modifier=Modifier.padding(top=8.dp))
-   // The playback-driven waveform is unchanged; only its containing layout moves.
-   CompanionWaveform(ui.phase,vm,Modifier.weight(.52f).fillMaxWidth())
-   Column(Modifier.weight(.48f).fillMaxWidth().verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) {
-    if(caption!=null) {
-     Text("SARAH SAYS",color=lavender,style=MaterialTheme.typography.labelMedium)
-     Spacer(Modifier.height(12.dp))
-     Text(visibleAnswer.orEmpty(),style=MaterialTheme.typography.titleLarge,textAlign=TextAlign.Center,lineHeight=29.sp)
-    } else if(ui.phase !in setOf("ready","done")) Text(ui.status,style=MaterialTheme.typography.bodyMedium,textAlign=TextAlign.Center)
-    if(caption!=null && ui.phase in setOf("error","uncertain","cancelled")) Text(ui.status,style=MaterialTheme.typography.bodySmall,textAlign=TextAlign.Center)
-    if(denied) {Text("Microphone denied. Enable permission in Android settings.",style=MaterialTheme.typography.bodySmall);TextButton(onClick=onPermissions,modifier=Modifier.heightIn(min=48.dp)) {Text("Open app settings")}}
-    if(ui.phase=="recording") Text("Recording · adaptive pause. Discard with footer; Stop & send sends once.",style=MaterialTheme.typography.bodySmall,textAlign=TextAlign.Center)
-    if(ui.phase in setOf("uncertain","confirming","polling","finalizing","uploading","reply_audio_pending","cancelling","creating","disconnected") || ui.phase=="error" && !ui.canCapture) {
-     ActionPanel(ui,vm,onMic,denied,onPermissions)
-    }
-   }
-  }
-  Surface(shape=RoundedCornerShape(20.dp),color=MaterialTheme.colorScheme.surface,modifier=Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=6.dp)) {
-   Row(Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-    Column(Modifier.weight(1f)) {
-     Text(if(ui.canCapture) "● Connected" else if(listener!="off" || ui.phase in setOf("recording","playing","polling")) "● Voice session" else "○ Connection",style=MaterialTheme.typography.labelSmall,maxLines=1,overflow=TextOverflow.Ellipsis)
-     Text(when {ui.phase=="recording"->"Recording now";listener=="off"->"Microphone off";ui.phase=="playing"->"Wake paused during reply";listener=="Wake listening"->"Wake ready · mic on";else->"Wake: $listener"},style=MaterialTheme.typography.labelSmall,color=Color(0xffa99fb8),maxLines=1,overflow=TextOverflow.Ellipsis)
-    }
-    OutlinedButton(onClick=when {listener!="off"->onStopListener;ui.phase=="recording"->vm::discard;else->onListener},modifier=Modifier.heightIn(min=48.dp).semantics {contentDescription=when {listener!="off"->"Stop microphone";ui.phase=="recording"->"Discard recording";else->"Enable persistent ${WakePhrase.display} microphone"}},contentPadding=PaddingValues(horizontal=7.dp)) {
-     Text(when {listener!="off"->"Stop mic";ui.phase=="recording"->"Discard";else->"Wake off"},style=MaterialTheme.typography.labelSmall,maxLines=1)
-    }
-    val canTalk=ui.hasConfig && ui.canCapture && listener=="off" && ui.phase in setOf("ready","done","error","cancelled")
-    Button(onClick=when(ui.phase) {"playing"->vm::stopAudio;"recording"->vm::send;else->onMic},enabled=ui.phase in setOf("playing","recording") || canTalk,modifier=Modifier.heightIn(min=48.dp),contentPadding=PaddingValues(horizontal=10.dp)) {
-     Text(when(ui.phase) {"playing"->"■ Stop";"recording"->"■ Stop & send";"ready","done","error","cancelled"->"Tap to talk";else->"Working"},style=MaterialTheme.typography.labelMedium,maxLines=1)
-    }
-    TextButton(onClick=onHistory,modifier=Modifier.sizeIn(minWidth=48.dp,minHeight=48.dp).semantics {contentDescription=if(expanded) "Close history" else "History"},contentPadding=PaddingValues(0.dp)) {Text("History ›",style=MaterialTheme.typography.labelSmall,maxLines=1)}
    }
   }
  }
@@ -474,7 +326,7 @@ internal fun formatInstalledVersion(versionName:String?,versionCode:Long):String
   Text(text,modifier=Modifier.padding(12.dp).semantics {contentDescription="Status: $text"},style=MaterialTheme.typography.bodyMedium)
  }
 }
-@Composable private fun ActionPanel(ui:SarahViewModel.Ui,vm:SarahViewModel,onMic:()->Unit,denied:Boolean,onSettings:()->Unit) {
+@Composable internal fun ActionPanel(ui:SarahViewModel.Ui,vm:SarahViewModel,onMic:()->Unit,denied:Boolean,onSettings:()->Unit) {
  var recoveryConfirm by remember { mutableStateOf(false) }
  if(recoveryConfirm && ui.phase=="uncertain") AlertDialog(
   onDismissRequest={recoveryConfirm=false},
@@ -506,10 +358,13 @@ internal fun formatInstalledVersion(versionName:String?,versionCode:Long):String
   } else if(ui.phase=="polling") {
    Text("Waiting for actual server status; no progress estimate")
    OutlinedButton(onClick=vm::cancelTurn,modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) {Text("■ Stop server turn (no rollback)")}
+  } else if(ui.phase=="handing-off") {
+   Text(ui.status,style=MaterialTheme.typography.bodyMedium)
   } else if(ui.hasConfig && ui.canCapture && ui.phase in setOf("ready","done","error","cancelled")) {
    val listening by HeySarahListenerService.status.collectAsStateWithLifecycle()
-   Button(onClick=onMic,enabled=listening=="off",modifier=Modifier.fillMaxWidth().heightIn(min=72.dp)) {Text("● Tap to talk",style=MaterialTheme.typography.titleMedium)}
-   if(listening!="off") Text("Stop ${WakePhrase.display} before manual command capture.")
+   Button(onClick=onMic,enabled=manualTapAvailable(listening),modifier=Modifier.fillMaxWidth().heightIn(min=72.dp)) {Text("● Tap to talk",style=MaterialTheme.typography.titleMedium)}
+   if(manualWakeSwitching() && listening=="Wake listening") Text("Tap pauses wake listening until this request finishes. Stop turns listening off.")
+   else if(listening!="off") Text("Stop ${WakePhrase.display} before manual command capture.")
    if(denied) {Text("Microphone denied. Enable permission in Android settings.");TextButton(onClick=onSettings) {Text("Open app settings")}}
   } else {
    Text("Authenticated connection required before recording",style=MaterialTheme.typography.bodySmall)

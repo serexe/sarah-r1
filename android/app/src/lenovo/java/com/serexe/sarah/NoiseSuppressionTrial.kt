@@ -9,7 +9,7 @@ internal class NoiseSuppressionTrial private constructor(
  private var effect: Effect?,
  private val lane: String,
  private val report: (String) -> Unit
-) {
+):RecorderEffect {
  interface Effect {
   fun enable(): Int
   fun enabled(): Boolean
@@ -61,7 +61,7 @@ internal class NoiseSuppressionTrial private constructor(
  }
 
  /** Once only, by same recorder owner, before its AudioRecord.release(). */
- fun close(): Boolean {
+ override fun close(): Boolean {
   val owned=effect ?: return true
   effect=null
   val released=try {owned.release();true} catch (_: Exception) {false} catch (_: LinkageError) {false}

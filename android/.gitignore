@@ -22,6 +22,7 @@ local.properties
 *.iml
 *signing-pass*
 *.pcm
+/review-evidence/
 # Audited launcher assets; parent repository ignores arbitrary PNGs.
 !/artwork/launcher-artwork-original.png
 !/app/src/main/res/mipmap-*/ic_launcher.png
